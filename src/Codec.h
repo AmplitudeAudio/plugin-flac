@@ -35,7 +35,6 @@ public:
         explicit FlacDecoderInternal(FlacDecoder* decoder)
             : _decoder(decoder)
             , _decoder_handle(nullptr)
-            , _need_more_frames(false)
             , _current_output_buffer(nullptr)
             , _read_frame_count(0)
             , _current_output_buffer_size(0)
@@ -63,17 +62,12 @@ public:
 
         [[nodiscard]] bool need_more_frames() const
         {
-            return _need_more_frames;
+            return _read_frame_count < _current_output_buffer_size;
         }
 
         [[nodiscard]] AmUInt64 read_frame_count() const
         {
             return _read_frame_count;
-        }
-
-        void reset_read_frame_count()
-        {
-            _read_frame_count = 0;
         }
 
         // Static callback functions for C API
@@ -95,7 +89,6 @@ public:
         FlacDecoder* _decoder;
         FLAC__StreamDecoder* _decoder_handle;
 
-        bool _need_more_frames;
         AmUInt64 _read_frame_count;
 
         AudioBuffer* _current_output_buffer;
@@ -217,6 +210,7 @@ public:
         friend class FlacEncoderInternal;
 
         bool _initialized;
+        AmUInt32 _bits_per_sample = 16;
 
         std::shared_ptr<File> _file;
         FlacEncoderInternal _flac;
