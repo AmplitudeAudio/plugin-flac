@@ -12,6 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#include <cmath>
+
 #include <Codec.h>
 
 FlacCodec::FlacDecoderInternal::~FlacDecoderInternal()
@@ -28,6 +30,7 @@ void FlacCodec::FlacDecoderInternal::set_current_output_buffer(AudioBuffer* outp
     _current_output_buffer = output;
     _current_output_buffer_size = size;
     _current_output_buffer_offset = offset;
+    _read_frame_count = 0;
 }
 
 ::FLAC__StreamDecoderWriteStatus FlacCodec::FlacDecoderInternal::write_callback(
@@ -35,31 +38,29 @@ void FlacCodec::FlacDecoderInternal::set_current_output_buffer(AudioBuffer* outp
 {
     auto* self = static_cast<FlacDecoderInternal*>(client_data);
 
+    // Seeking decodes the target frame, even when nobody is waiting for it.
     if (self->_current_output_buffer == nullptr)
+        return ::FLAC__STREAM_DECODER_WRITE_STATUS_CONTINUE;
+
+    if (frame->header.channels != self->_decoder->m_format.GetNumChannels())
         return ::FLAC__STREAM_DECODER_WRITE_STATUS_ABORT;
 
-    AmUInt64 sample = self->_read_frame_count % self->_current_output_buffer_size;
+    const AmUInt64 remaining = self->_current_output_buffer_size - self->_read_frame_count;
+    const AmUInt64 frames = AM_MIN(static_cast<AmUInt64>(frame->header.blocksize), remaining);
+    const AmUInt64 start = self->_current_output_buffer_offset + self->_read_frame_count;
 
-    self->_need_more_frames = true;
+    // Samples are signed integers of the bit depth of the file, right-aligned.
+    const AmReal32 scale = 1.0f / static_cast<AmReal32>(1u << (frame->header.bits_per_sample - 1));
 
-    for (AmUInt32 i = 0; i < frame->header.blocksize; i++)
+    for (AmUInt32 j = 0; j < frame->header.channels; j++)
     {
-        for (AmUInt32 j = 0; j < frame->header.channels; j++)
-        {
-            auto& channel = self->_current_output_buffer->GetChannel(j);
-            channel[sample + self->_current_output_buffer_offset] = AmInt16ToReal32(buffer[j][i]);
-        }
+        auto& channel = self->_current_output_buffer->GetChannel(j);
 
-        sample++;
-
-        if (sample >= self->_current_output_buffer_size)
-        {
-            self->_need_more_frames = false;
-            break;
-        }
+        for (AmUInt64 i = 0; i < frames; i++)
+            channel[start + i] = static_cast<AmReal32>(buffer[j][i]) * scale;
     }
 
-    self->_read_frame_count = sample;
+    self->_read_frame_count += frames;
 
     return FLAC__STREAM_DECODER_WRITE_STATUS_CONTINUE;
 }
@@ -184,7 +185,17 @@ bool FlacCodec::FlacDecoderInternal::process_single()
 
 bool FlacCodec::FlacDecoderInternal::seek_absolute(FLAC__uint64 sample)
 {
-    return (!_decoder_handle) ? false : FLAC__stream_decoder_seek_absolute(_decoder_handle, sample);
+    if (!_decoder_handle)
+        return false;
+
+    if (FLAC__stream_decoder_seek_absolute(_decoder_handle, sample))
+        return true;
+
+    // A failed seek leaves the decoder unusable until it is flushed.
+    if (get_state() == FLAC__STREAM_DECODER_SEEK_ERROR)
+        FLAC__stream_decoder_flush(_decoder_handle);
+
+    return false;
 }
 
 FLAC__StreamDecoderState FlacCodec::FlacDecoderInternal::get_state() const
@@ -361,13 +372,11 @@ AmUInt64 FlacCodec::FlacDecoder::Load(AudioBuffer* out)
 
     _flac.set_current_output_buffer(out, m_format.GetFramesCount(), 0);
 
-    if (!Seek(0))
-        return 0;
+    const bool loaded = Seek(0) && _flac.process_until_end_of_stream();
+    const AmUInt64 read = _flac.read_frame_count();
+    _flac.set_current_output_buffer(nullptr, 0, 0);
 
-    if (_flac.process_until_end_of_stream())
-        return _flac.read_frame_count();
-
-    return 0;
+    return loaded ? read : 0;
 }
 
 AmUInt64 FlacCodec::FlacDecoder::Stream(AudioBuffer* out, AmUInt64 bufferOffset, AmUInt64 seekOffset, AmUInt64 length)
@@ -377,13 +386,13 @@ AmUInt64 FlacCodec::FlacDecoder::Stream(AudioBuffer* out, AmUInt64 bufferOffset,
 
     _flac.set_current_output_buffer(out, length, bufferOffset);
 
-    bool seeked = Seek(seekOffset);
+    if (Seek(seekOffset))
+        while (_flac.need_more_frames() && _flac.get_state() != FLAC__STREAM_DECODER_END_OF_STREAM)
+            if (!_flac.process_single())
+                break;
 
-    while (_flac.need_more_frames() && _flac.get_state() != FLAC__STREAM_DECODER_END_OF_STREAM)
-        _flac.process_single();
-
-    AmUInt64 read = _flac.read_frame_count();
-    _flac.reset_read_frame_count();
+    const AmUInt64 read = _flac.read_frame_count();
+    _flac.set_current_output_buffer(nullptr, 0, 0);
 
     return read;
 }
@@ -412,7 +421,10 @@ bool FlacCodec::FlacEncoder::Open(std::shared_ptr<File> file)
         return false;
     }
 
-    if (!_flac.set_channels(m_format.GetNumChannels()) || !_flac.set_bits_per_sample(m_format.GetBitsPerSample()) ||
+    // Floating-point samples hold 24 bits of precision: a deeper file would only be larger.
+    _bits_per_sample = AM_MIN(static_cast<AmUInt32>(m_format.GetBitsPerSample()), 24u);
+
+    if (!_flac.set_channels(m_format.GetNumChannels()) || !_flac.set_bits_per_sample(_bits_per_sample) ||
         !_flac.set_sample_rate(m_format.GetSampleRate()))
     {
         _file.reset();
@@ -458,14 +470,14 @@ AmUInt64 FlacCodec::FlacEncoder::Write(AudioBuffer* in, AmUInt64 offset, AmUInt6
     std::vector<FLAC__int32> flac_buffer;
     flac_buffer.reserve(length * channels);
 
+    const auto scale = static_cast<AmReal32>(1u << (_bits_per_sample - 1));
+
     for (AmUInt64 frame = 0; frame < length; frame++)
     {
         for (AmUInt16 channel = 0; channel < channels; channel++)
         {
-            AmReal32 sample = (*in)[channel][offset + frame];
-            AmInt16 sampleInt16 = AmReal32ToInt16(sample);
-
-            flac_buffer.push_back(static_cast<FLAC__int32>(sampleInt16));
+            const AmReal32 sample = std::round((*in)[channel][offset + frame] * scale);
+            flac_buffer.push_back(static_cast<FLAC__int32>(AM_CLAMP(sample, -scale, scale - 1.0f)));
         }
     }
 

@@ -2,41 +2,62 @@
 
 The official Amplitude Audio plugin that adds encoding/decoding of FLAC files to your project.
 
-## How to build
+Requires the [Amplitude Audio SDK](https://github.com/AmplitudeAudio/sdk) 1.0.0 or later.
 
-This plugin used [CMake](https://cmake.org) and [vcpkg](https://vcpkg.io). You may need to install them first before to build.
+## Install
 
-Configure the CMake project by giving the path to your Amplitude Audio SDK installation:
+Projects built with [xmake](https://xmake.io) can add the plugin as a package:
 
-```bash
-$ cmake -DCMAKE_TOOLCHAIN_FILE:STRING=/path/to/vcpkg/scripts/buildsystems/vcpkg.cmake -DAM_SDK_PATH:STRING=/path/to/sdk --no-warn-unused-cli -S/path/to/plugin-flac -B/path/to/plugin-flac/build -G Ninja
+```lua
+add_repositories("amplitude-audio https://github.com/AmplitudeAudio/repo-xmake.git")
+add_requires("amplitudeaudiosdk", "amplitude-plugin-flac", { configs = { shared = true } })
+
+target("game")
+  add_packages("amplitudeaudiosdk", "amplitude-plugin-flac")
 ```
 
-> Note: We recommend to use Ninja as the generator, but you can use the one you wish.
+Remove `shared = true` to link the SDK and the plugin statically.
 
-Once configured, you can build the project using:
+For other projects, build the plugin as shown below, or download it from the [releases](https://github.com/AmplitudeAudio/plugin-flac/releases).
 
-```bash
-$ cmake --build /path/to/plugin-flac/build --target all
-```
+## Build
 
-Then, you can install the plugin in the SDK folder with:
+You need xmake 3.0.4 or later and a C++20 compiler. The SDK and the other dependencies are downloaded and built by xmake.
 
 ```bash
-$ cmake --build /path/to/plugin-flac/build --target install
+xmake f -m release        # or: -m debug
+xmake build
+xmake test
+xmake install -o /path/to/sdk
 ```
 
-## How to use
+The last command installs the library in `lib/<arch>-<platform>/shared`, the same folder as the libraries of the SDK. Add `--static_plugin=y` to the first command to build a static library instead, installed in `lib/<arch>-<platform>/static`. Plugins are always static on iOS and Android.
 
-The plugin identifier is `AmplitudeFlacCodecPlugin`, you will just have to use that name when loading the plugin through the engine:
+## Use
+
+Load the plugin after the memory manager is initialized, and before the engine is:
 
 ```cpp
 // Release builds
-Engine::LoadPlugin(AM_OS_STRING("AmplitudeFlacCodecPlugin"));
+Engine::LoadPlugin(AM_OS_STRING("AmplitudeCodecFlac"));
 
 // Debug builds
-Engine::LoadPlugin(AM_OS_STRING("AmplitudeFlacCodecPlugin_d"));
+Engine::LoadPlugin(AM_OS_STRING("AmplitudeCodecFlac_d"));
 ```
+
+If the library is not next to your game, call `Engine::AddPluginSearchPath()` first.
+
+When the plugin is linked statically, reference it once in a source file of your game, then register it:
+
+```cpp
+// At global scope
+AM_STATIC_LINK_PLUGIN(FlacCodec)
+
+// Before the initialization of the engine
+Engine::RegisterStaticPlugins();
+```
+
+The engine then plays the `.flac` files of your project like any other sound. Files of any bit depth are supported. The encoder accepts mono and stereo sounds, and writes up to 24 bits per sample.
 
 ## License
 
